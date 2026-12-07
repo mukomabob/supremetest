@@ -4,12 +4,14 @@ Usage:
     python sync.py --list                 # show the inquiries that your login can read
     python sync.py                        # copy all inquiries
     python sync.py "AR-Customers" GL-TBs  # copy only these inquiries
+    python sync.py --force GL-TBs         # replace the data even if the row count drops a lot
 """
 import os
 import re
 import sys
 import json
 import sqlite3
+import time
 import datetime as dt
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
@@ -28,9 +30,11 @@ BASE = env("URL").rstrip("/")
 TENANT = env("TENANT").strip()
 USER = env("USER")
 PASSWORD = env("PASSWORD")
-PAGE_SIZE = int(os.getenv("PAGE_SIZE", "5000"))
+PAGE_SIZE = int(os.getenv("PAGE_SIZE", "500"))
 DB_PATH = os.getenv("DB_PATH", "data/supreme.db")
 SKIP = {s.strip() for s in os.getenv("SKIP_INQUIRIES", "").split(",") if s.strip()}
+RETRIES = int(os.getenv("RETRIES", "3"))            # extra tries after a timeout or network error
+MIN_KEEP_RATIO = float(os.getenv("MIN_KEEP_RATIO", "0.5"))  # keep old data if new rows < 50% of last time
 
 ODATA_ROOT = f"{BASE}/odata/{quote(TENANT)}" if TENANT else f"{BASE}/odata"
 
@@ -47,9 +51,30 @@ def check(r: requests.Response):
     r.raise_for_status()
 
 
+class RowDropError(Exception):
+    """The new copy has far fewer rows than the last good copy."""
+
+
+def get(s, url, **kw):
+    """GET with retries after timeouts, network errors and 5xx server errors (not after 401/403/404)."""
+    for attempt in range(RETRIES + 1):
+        try:
+            r = s.get(url, **kw)
+            if r.status_code >= 500 and attempt < RETRIES:
+                raise requests.HTTPError(f"{r.status_code} Server Error", response=r)
+            return r
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError,
+                requests.exceptions.ChunkedEncodingError) as e:
+            if attempt == RETRIES:
+                raise
+            wait = 10 * (attempt + 1)
+            print(f"\n    retry {attempt + 1}/{RETRIES} in {wait}s ({type(e).__name__}) ... ", end="", flush=True)
+            time.sleep(wait)
+
+
 def list_inquiries(s) -> list[str]:
     """Read the OData service document. It lists every published inquiry."""
-    r = s.get(ODATA_ROOT, timeout=60)
+    r = get(s, ODATA_ROOT, timeout=60)
     check(r)
     ns = {"app": "http://www.w3.org/2007/app", "atom": "http://www.w3.org/2005/Atom"}
     root = ET.fromstring(r.content)
@@ -57,18 +82,33 @@ def list_inquiries(s) -> list[str]:
 
 
 def fetch_rows(s, name: str):
-    """Yield all rows of one inquiry, one page at a time."""
+    """Return all rows of one inquiry, one page at a time.
+
+    Stops only at an EMPTY page (or when there is no next-page link), because Acumatica can send fewer
+    rows per page than asked for. A short page is not a sign of the last page.
+    """
     url = f"{ODATA_ROOT}/{quote(name)}"
-    skip = 0
+    out, skip, first_keys = [], 0, set()
+    next_url = None
     while True:
-        r = s.get(url, params={"$format": "json", "$top": PAGE_SIZE, "$skip": skip}, timeout=300)
+        if next_url:
+            r = get(s, next_url, timeout=300)
+        else:
+            r = get(s, url, params={"$format": "json", "$top": PAGE_SIZE, "$skip": skip}, timeout=300)
         check(r)
         data = r.json()
         rows = data.get("value", [])
-        yield from rows
-        if len(rows) < PAGE_SIZE:
-            return
-        skip += PAGE_SIZE
+        if not rows:
+            return out
+        key = json.dumps(rows[0], sort_keys=True, default=str)
+        if key in first_keys:  # the server ignored $skip and sent the same page again
+            raise ValueError(f"paging error: page at row {skip} repeats an earlier page")
+        first_keys.add(key)
+        out.extend(rows)
+        next_url = data.get("odata.nextLink") or data.get("@odata.nextLink")
+        if next_url and not next_url.startswith("http"):
+            next_url = f"{ODATA_ROOT}/{next_url}"
+        skip += len(rows)
 
 
 def table_name(name: str) -> str:
@@ -90,9 +130,21 @@ def clean(v):
     return v
 
 
-def save(con, name: str, rows: list):
-    """Replace the table with the new rows, in one transaction."""
+def last_good_rows(con, table):
+    r = con.execute("SELECT rows FROM _sync_log WHERE table_name=? AND rows IS NOT NULL", (table,)).fetchone()
+    return r[0] if r else None
+
+
+def save(con, name: str, rows: list, force=False):
+    """Replace the table with the new rows, in one transaction.
+
+    If the new copy has far fewer rows than the last good copy, keep the old data (unless force=True).
+    """
     table = table_name(name)
+    before = last_good_rows(con, table)
+    if not force and before and before >= 100 and len(rows) < before * MIN_KEEP_RATIO:
+        raise RowDropError(f"only {len(rows):,} rows now, {before:,} last time - old data kept "
+                           f"(check, then run with --force to accept)")
     rows = [{k: clean(v) for k, v in row.items() if not k.startswith(("odata.", "@odata", "__"))} for row in rows]
     cols = list(dict.fromkeys(c for row in rows for c in row))
     q = lambda c: '"' + c.replace('"', '""') + '"'
@@ -125,6 +177,7 @@ def main():
         print(f"\n{len(names)} inquiries")
         return
 
+    force = "--force" in sys.argv
     wanted = [a for a in sys.argv[1:] if not a.startswith("--")]
     if wanted:
         missing = [w for w in wanted if w not in names]
@@ -143,8 +196,13 @@ def main():
     for i, name in enumerate(names, 1):
         print(f"[{i}/{len(names)}] {name} ... ", end="", flush=True)
         try:
-            table, n_rows, n_cols = save(con, name, list(fetch_rows(s, name)))
+            table, n_rows, n_cols = save(con, name, fetch_rows(s, name), force=force)
             print(f"{n_rows} rows, {n_cols} columns -> {table}")
+        except RowDropError as e:
+            failed += 1
+            print(f"WARNING: {e}")
+            with con:
+                con.execute("UPDATE _sync_log SET error=? WHERE table_name=?", (f"WARNING: {e}"[:500], table_name(name)))
         except (requests.RequestException, ValueError) as e:
             failed += 1
             print(f"FAILED: {e}")
